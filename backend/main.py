@@ -3,7 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import os
-import shutil
+import tempfile
+import uuid
 from pathlib import Path
 
 from backend.rag.pipeline import create_rag_prompt
@@ -19,8 +20,11 @@ from backend.graph_rag.graph_store import get_graph
 app = FastAPI(
     title="DocuMed RAG API",
     description="Medical document question answering system",
-    version="1.1.0"
+    version="1.2.0",
 )
+
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+EMBEDDING_BATCH_SIZE = 16
 
 FRONTEND_URLS = [
     item.strip()
@@ -128,14 +132,39 @@ async def upload_pdf(file: UploadFile = File(...)):
 
     upload_directory = Path("data/uploads")
     upload_directory.mkdir(parents=True, exist_ok=True)
-    file_path = upload_directory / filename
+    temp_path = None
+    total_bytes = 0
+    upload_id = uuid.uuid4().hex
 
     try:
-        with file_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        # Stream the upload to disk instead of copying the complete request
+        # body into another in-memory buffer.
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            suffix=".pdf",
+            prefix="documed_",
+            dir=upload_directory,
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            while True:
+                block = await file.read(1024 * 1024)
+                if not block:
+                    break
+                total_bytes += len(block)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="PDF is too large. Maximum upload size is 15 MB.",
+                    )
+                temp_file.write(block)
 
+        print(
+            f"Upload received: {filename} ({total_bytes} bytes). Extracting PDF.",
+            flush=True,
+        )
         chunks = extract_pdf_chunks(
-            pdf_path=str(file_path),
+            pdf_path=str(temp_path),
             source_name=filename,
         )
         if not chunks:
@@ -144,17 +173,52 @@ async def upload_pdf(file: UploadFile = File(...)):
                 "message": "Could not extract readable text from this PDF.",
             }
 
-        embeddings = embed_texts([chunk["text"] for chunk in chunks])
-        number_of_chunks = add_documents(chunks, embeddings)
-        number_of_relationships = build_graph(chunks)
+        print(f"PDF extraction complete: {len(chunks)} chunks.", flush=True)
 
+        number_of_chunks = 0
+        for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
+            batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
+            texts = [chunk["text"] for chunk in batch]
+            print(
+                f"Embedding and storing chunks {start + 1}-"
+                f"{start + len(batch)} of {len(chunks)}.",
+                flush=True,
+            )
+            embeddings = embed_texts(texts, batch_size=EMBEDDING_BATCH_SIZE)
+            number_of_chunks += add_documents(
+                batch,
+                embeddings,
+                document_id_prefix=f"{upload_id}_{start}",
+            )
+            del texts, embeddings, batch
+
+        print("Vector indexing complete. Building knowledge graph.", flush=True)
+        number_of_relationships = build_graph(chunks)
+        page_count = len({chunk["page"] for chunk in chunks})
+        del chunks
+
+        print(
+            f"Upload complete: {filename}; chunks={number_of_chunks}; "
+            f"relationships={number_of_relationships}.",
+            flush=True,
+        )
         return {
             "success": True,
             "filename": filename,
-            "pages": len({chunk["page"] for chunk in chunks}),
+            "pages": page_count,
             "chunks": number_of_chunks,
             "relationships": number_of_relationships,
             "message": f"{filename} uploaded and added to the DocuMed knowledge base.",
         }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"PDF upload failed for {filename}: {type(exc).__name__}: {exc}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"PDF processing failed: {type(exc).__name__}. Check backend logs.",
+        ) from exc
     finally:
         await file.close()
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
