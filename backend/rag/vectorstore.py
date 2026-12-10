@@ -1,10 +1,17 @@
-import uuid
+import os
 
 import chromadb
+from chromadb.config import Settings
 
+
+# Keep the existing local database path by default. On Render, set
+# CHROMA_PATH=data/chroma_render_v2 to start with a clean database directory
+# without deleting or overwriting the existing data/chroma database.
+CHROMA_PATH = os.getenv("CHROMA_PATH", "data/chroma")
 
 client = chromadb.PersistentClient(
-    path="data/chroma"
+    path=CHROMA_PATH,
+    settings=Settings(anonymized_telemetry=False),
 )
 
 collection = client.get_or_create_collection(
@@ -13,7 +20,6 @@ collection = client.get_or_create_collection(
 
 
 def add_documents(chunks, embeddings):
-
     ids = [
         f"{chunk['source']}_page_{chunk['page']}_chunk_{i}"
         for i, chunk in enumerate(chunks)
@@ -41,8 +47,8 @@ def add_documents(chunks, embeddings):
 
     return len(chunks)
 
-def search(query_embedding, top_k=5):
 
+def search(query_embedding, top_k=5):
     results = collection.query(
         query_embeddings=[query_embedding],
         n_results=top_k
