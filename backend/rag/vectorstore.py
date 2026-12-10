@@ -1,12 +1,12 @@
 import os
+import uuid
 
 import chromadb
 from chromadb.config import Settings
 
 
 # Keep the existing local database path by default. On Render, set
-# CHROMA_PATH=data/chroma_render_v2 to start with a clean database directory
-# without deleting or overwriting the existing data/chroma database.
+# CHROMA_PATH=data/chroma_render_v2 to use a clean database directory.
 CHROMA_PATH = os.getenv("CHROMA_PATH", "data/chroma")
 
 client = chromadb.PersistentClient(
@@ -19,21 +19,21 @@ collection = client.get_or_create_collection(
 )
 
 
-def add_documents(chunks, embeddings):
+def add_documents(chunks, embeddings, document_id_prefix=None):
+    if not chunks:
+        return 0
+
+    prefix = document_id_prefix or uuid.uuid4().hex
     ids = [
-        f"{chunk['source']}_page_{chunk['page']}_chunk_{i}"
+        f"{prefix}_{chunk['page']}_{i}"
         for i, chunk in enumerate(chunks)
     ]
 
-    documents = [
-        chunk["text"]
-        for chunk in chunks
-    ]
-
+    documents = [chunk["text"] for chunk in chunks]
     metadatas = [
         {
             "source": chunk["source"],
-            "page": chunk["page"]
+            "page": chunk["page"],
         }
         for chunk in chunks
     ]
@@ -42,7 +42,7 @@ def add_documents(chunks, embeddings):
         ids=ids,
         documents=documents,
         embeddings=embeddings,
-        metadatas=metadatas
+        metadatas=metadatas,
     )
 
     return len(chunks)
@@ -51,7 +51,6 @@ def add_documents(chunks, embeddings):
 def search(query_embedding, top_k=5):
     results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=top_k
+        n_results=top_k,
     )
-
     return results

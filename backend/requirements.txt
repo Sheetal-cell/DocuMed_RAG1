@@ -3,7 +3,7 @@ uvicorn[standard]==0.34.0
 python-multipart==0.0.20
 pypdf==5.4.0
 chromadb==0.6.3
-sentence-transformers==3.4.1
+fastembed==0.7.4
 python-dotenv==1.0.1
 networkx==3.4.2
 torch==2.6.0
