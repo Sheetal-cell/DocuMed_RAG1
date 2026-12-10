@@ -2,6 +2,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+import gc
 import os
 import tempfile
 import uuid
@@ -20,11 +21,12 @@ from backend.graph_rag.graph_store import get_graph
 app = FastAPI(
     title="DocuMed RAG API",
     description="Medical document question answering system",
-    version="1.2.0",
+    version="1.2.1",
 )
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-EMBEDDING_BATCH_SIZE = 16
+# Very small batches for low-memory Render instances.
+EMBEDDING_BATCH_SIZE = 4
 
 FRONTEND_URLS = [
     item.strip()
@@ -137,8 +139,6 @@ async def upload_pdf(file: UploadFile = File(...)):
     upload_id = uuid.uuid4().hex
 
     try:
-        # Stream the upload to disk instead of copying the complete request
-        # body into another in-memory buffer.
         with tempfile.NamedTemporaryFile(
             mode="wb",
             suffix=".pdf",
@@ -179,9 +179,9 @@ async def upload_pdf(file: UploadFile = File(...)):
         for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
             batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
             texts = [chunk["text"] for chunk in batch]
+            end = start + len(batch)
             print(
-                f"Embedding and storing chunks {start + 1}-"
-                f"{start + len(batch)} of {len(chunks)}.",
+                f"Embedding and storing chunks {start + 1}-{end} of {len(chunks)}.",
                 flush=True,
             )
             embeddings = embed_texts(texts, batch_size=EMBEDDING_BATCH_SIZE)
@@ -191,11 +191,13 @@ async def upload_pdf(file: UploadFile = File(...)):
                 document_id_prefix=f"{upload_id}_{start}",
             )
             del texts, embeddings, batch
+            gc.collect()
 
         print("Vector indexing complete. Building knowledge graph.", flush=True)
         number_of_relationships = build_graph(chunks)
         page_count = len({chunk["page"] for chunk in chunks})
         del chunks
+        gc.collect()
 
         print(
             f"Upload complete: {filename}; chunks={number_of_chunks}; "
