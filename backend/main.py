@@ -1,42 +1,40 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import os
 import shutil
+from pathlib import Path
 
-from backend.graph_rag import graph_retriever
 from backend.rag.pipeline import create_rag_prompt
-from backend.rag.llm_local_small import generate_answer
-
+from backend.rag.generation import generate_answer
 from backend.rag.pdf_processor import extract_pdf_chunks
 from backend.rag.embeddings import embed_texts
 from backend.rag.vectorstore import add_documents
-
-
 from backend.graph_rag.graph_builder import build_graph
 from backend.graph_rag.graph_pipeline import graph_answer
+from backend.graph_rag.graph_store import get_graph
 
 
 app = FastAPI(
     title="DocuMed RAG API",
     description="Medical document question answering system",
-    version="1.0.0"
+    version="1.1.0"
 )
 
-FRONTEND_URL = os.getenv(
-    "FRONTEND_URL",
-    "http://localhost:5173"
-)
-
+FRONTEND_URLS = [
+    item.strip()
+    for item in os.getenv("FRONTEND_URL", "http://localhost:5173").split(",")
+    if item.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    FRONTEND_URL,
-],
+    allow_origins=list(dict.fromkeys([
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        *FRONTEND_URLS,
+    ])),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -46,214 +44,117 @@ app.add_middleware(
 class QuestionRequest(BaseModel):
     question: str
 
+
 class GraphQuestionRequest(BaseModel):
     question: str
 
-# ========================================
-# ROOT
-# ========================================
 
 @app.get("/")
 def root():
+    return {"message": "DocuMed RAG API is running"}
 
+
+@app.get("/health")
+def health():
     return {
-        "message": "DocuMed RAG API is running"
+        "status": "ok",
+        "generation_provider": os.getenv("GENERATION_PROVIDER", "groq"),
     }
 
-
-# ========================================
-# ASK QUESTION
-# ========================================
 
 @app.post("/ask")
 def ask_question(request: QuestionRequest):
-
     question = request.question.strip()
-
     if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
 
+    result = create_rag_prompt(question)
+    if not result["documents"]:
         return {
-            "error": "Question cannot be empty"
+            "question": question,
+            "answer": "I could not find this information in the provided documents.",
+            "sources": [],
         }
 
-    # Retrieve relevant documents
-    result = create_rag_prompt(question)
-
-    # Generate answer using local Qwen
-    answer = generate_answer(
-        result["prompt"]
-    )
-
-    # Prepare source information
+    answer = generate_answer(result["prompt"])
     sources = []
-
     for metadata, distance, document in zip(
-        result["metadata"],
-        result["distances"],
-        result["documents"]
+        result["metadata"], result["distances"], result["documents"]
     ):
-
-        similarity = 1 - float(distance)
-
         sources.append({
             "source": metadata["source"],
             "page": metadata["page"],
-            "similarity": round(similarity, 4),
-            "chunk": document
+            "similarity": round(1 - float(distance), 4),
+            "chunk": document,
         })
 
-    return {
-        "question": question,
-        "answer": answer,
-        "sources": sources
-    }
+    return {"question": question, "answer": answer, "sources": sources}
 
 
 @app.post("/graph-ask")
 def graph_ask(request: GraphQuestionRequest):
-
     question = request.question.strip()
-
     if not question:
-        return {
-            "error": "Question cannot be empty"
-        }
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
 
-    # Graph RAG logic
-    result = graph_retriever(question)
-
+    result = graph_answer(question)
     return {
         "question": question,
         "answer": result["answer"],
-        "sources": result.get("sources", [])
+        "sources": result.get("graph_context", []),
     }
+
 
 @app.get("/graph")
 def get_knowledge_graph():
-
-    graph = graph_retriever.get_graph()
-
-    nodes = [
+    graph = get_graph()
+    nodes = [{"id": str(node), "label": str(node)} for node in graph.nodes]
+    edges = [
         {
-            "id": str(node),
-            "label": str(node)
+            "source": str(source),
+            "target": str(target),
+            "label": str(data.get("relationship", "related")),
         }
-        for node in graph.nodes
+        for source, target, data in graph.edges(data=True)
     ]
+    return {"nodes": nodes, "edges": edges}
 
-    edges = []
-
-    for edge in graph.edges:
-
-        # If your graph edges contain relationship information
-        if isinstance(edge, dict):
-            edges.append({
-                "source": str(edge.get("source")),
-                "target": str(edge.get("target")),
-                "label": str(edge.get("relationship", "related"))
-            })
-
-        else:
-            # For simple edge tuples
-            edges.append({
-                "source": str(edge[0]),
-                "target": str(edge[1]),
-                "label": "related"
-            })
-
-    return {
-        "nodes": nodes,
-        "edges": edges
-    }
-
-# ========================================
-# UPLOAD PDF
-# ========================================
 
 @app.post("/upload")
-async def upload_pdf(
-    file: UploadFile = File(...)
-):
+async def upload_pdf(file: UploadFile = File(...)):
+    filename = Path(file.filename or "").name
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
-    # Check file type
-    if not file.filename.lower().endswith(".pdf"):
+    upload_directory = Path("data/uploads")
+    upload_directory.mkdir(parents=True, exist_ok=True)
+    file_path = upload_directory / filename
+
+    try:
+        with file_path.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        chunks = extract_pdf_chunks(
+            pdf_path=str(file_path),
+            source_name=filename,
+        )
+        if not chunks:
+            return {
+                "success": False,
+                "message": "Could not extract readable text from this PDF.",
+            }
+
+        embeddings = embed_texts([chunk["text"] for chunk in chunks])
+        number_of_chunks = add_documents(chunks, embeddings)
+        number_of_relationships = build_graph(chunks)
 
         return {
-            "success": False,
-            "message": "Only PDF files are supported."
+            "success": True,
+            "filename": filename,
+            "pages": len({chunk["page"] for chunk in chunks}),
+            "chunks": number_of_chunks,
+            "relationships": number_of_relationships,
+            "message": f"{filename} uploaded and added to the DocuMed knowledge base.",
         }
-
-
-    # Create upload directory
-    upload_directory = "data/uploads"
-
-    os.makedirs(
-        upload_directory,
-        exist_ok=True
-    )
-
-
-    # Save PDF
-    file_path = os.path.join(
-        upload_directory,
-        file.filename
-    )
-
-
-    with open(file_path, "wb") as buffer:
-
-        shutil.copyfileobj(
-            file.file,
-            buffer
-        )
-
-
-    # Extract text and create chunks
-    chunks = extract_pdf_chunks(
-        pdf_path=file_path,
-        source_name=file.filename
-    )
-
-
-    if not chunks:
-
-        return {
-            "success": False,
-            "message": "Could not extract readable text from this PDF."
-        }
-
-
-    # Create embeddings
-    texts = [
-        chunk["text"]
-        for chunk in chunks
-    ]
-
-    embeddings = embed_texts(texts)
-
-
-    # Store in Chroma
-    number_of_chunks = add_documents(
-        chunks,
-        embeddings
-    )
-
-    # Build knowledge graph
-    number_of_relationships = build_graph(
-        chunks
-    )
-
-
-    return {
-        "success": True,
-        "filename": file.filename,
-        "pages": len(set(
-            chunk["page"]
-            for chunk in chunks
-        )),
-        "chunks": number_of_chunks,
-        "message": (
-            f"{file.filename} uploaded and added "
-            "to the DocuMed knowledge base."
-        )
-    }
+    finally:
+        await file.close()

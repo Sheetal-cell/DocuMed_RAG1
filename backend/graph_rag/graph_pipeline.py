@@ -1,69 +1,38 @@
-from backend.graph_rag.graph_retriever import (
-    retrieve_graph_context
-)
-
-from backend.rag.llm_local_small import (
-    generate_answer
-)
+from backend.graph_rag.graph_retriever import retrieve_graph_context
+from backend.rag.generation import generate_answer
 
 
 def create_graph_prompt(question):
-
-    context = retrieve_graph_context(
-        question
-    )
-
+    context = retrieve_graph_context(question)
     if not context:
+        return None, []
 
-        return None
+    graph_context = "\n".join(context)
+    prompt = f"""You are DocuMed, a medical document question-answering assistant.
+Use ONLY the knowledge graph facts below. Do not add outside medical knowledge.
+If the graph does not contain enough information, say that it is not available
+in the knowledge graph. Do not diagnose or prescribe.
 
-    graph_context = "\n".join(
-        context
-    )
-
-    prompt = f"""
-You are DocuMed, a medical document
-question answering assistant.
-
-Answer the user's question using only
-the information provided in the knowledge graph.
-
-Knowledge graph:
-
+Knowledge graph facts:
 {graph_context}
 
 Question:
-
 {question}
-
-If the graph does not contain enough
-information, say that the information
-is not available in the graph.
 
 Answer clearly and concisely.
 """
-
-    return prompt
+    return prompt, context
 
 
 def graph_answer(question):
-
-    prompt = create_graph_prompt(
-        question
-    )
-
+    prompt, context = create_graph_prompt(question)
     if prompt is None:
-
         return {
             "answer": "No relevant information found in the knowledge graph.",
-            "graph_context": []
+            "graph_context": [],
         }
 
-    answer = generate_answer(
-        prompt
-    )
-
     return {
-        "answer": answer,
-        "graph_context": prompt
+        "answer": generate_answer(prompt),
+        "graph_context": context,
     }
